@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Bouquet Mosaic</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #stage {
+    display: block;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  .hud {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 999px;
+    background: rgba(18, 12, 16, 0.72);
+    border: 1px solid rgba(255, 220, 232, 0.14);
+    backdrop-filter: blur(8px);
+    opacity: 0.25;
+    transition: opacity 0.25s ease;
+    z-index: 10;
+  }
+  .hud:hover, .hud:focus-within { opacity: 0.96; }
+  .hud button {
+    background: transparent;
+    color: #e8cdd6;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font: 500 11px/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .hud button:hover {
+    color: #fff;
+    background: rgba(255, 200, 220, 0.12);
+  }
+  .hud button.active {
+    color: #fff;
+    background: rgba(212, 102, 142, 0.28);
+    border-color: rgba(242, 175, 200, 0.35);
+  }
+  .hint {
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255, 225, 236, 0.45);
+    font: 400 11px/1 system-ui, -apple-system, sans-serif;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    pointer-events: none;
+    transition: opacity 1.2s ease;
+  }
+  @media (max-width: 520px) {
+    .hud { bottom: 10px; opacity: 0.45; }
+    .hud button { padding: 5px 9px; font-size: 10px; }
+  }
+</style>
+</head>
+<body>
+<div class="hint" id="hint">Click anywhere to replay</div>
+<canvas id="stage"></canvas>
+
+<div class="hud" id="hud">
+  <button id="btn-replay" title="Replay assembly">Replay</button>
+  <button data-mode="mosaic" class="active">Mosaic</button>
+  <button data-mode="dots">Beads</button>
+</div>
+
+<script>
+(() => {
+  const COLS = 116;
+  const ROWS = 128;
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+  const hint = document.getElementById('hint');
+  const hud = document.getElementById('hud');
+
+  // --- Deterministic spatial noise for woven tapestry texture ---
+  function hash(x, y, seed = 0) {
+    let n = Math.imul(x + 37, 374761393) + Math.imul(y + 17, 668265263) + Math.imul(seed, 1442695041);
+    n = (n ^ (n >>> 13)) >>> 0;
+    n = Math.imul(n, 1274126177) >>> 0;
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+  }
+
+  function vnoise(x, y, scale = 4, seed = 0) {
+    const sx = x / scale, sy = y / scale;
+    const x0 = Math.floor(sx), y0 = Math.floor(sy);
+    const fx = sx - x0, fy = sy - y0;
+    const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+    const a = hash(x0, y0, seed), b = hash(x0 + 1, y0, seed);
+    const c = hash(x0, y0 + 1, seed), d = hash(x0 + 1, y0 + 1, seed);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  }
+
+  const clamp = (v, lo = 0, hi = 1) => v < lo ? lo : v > hi ? hi : v;
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const mixRGB = (c1, c2, t) => [
+    lerp(c1[0], c2[0], t),
+    lerp(c1[1], c2[1], t),
+    lerp(c1[2], c2[2], t)
+  ];
+
+  // Pixel buffer for bouquet (butterfly lives on its own animated layer)
+  const grid = new Float32Array(COLS * ROWS * 4);
+  const tag = new Uint8Array(COLS * ROWS);
+  // tags: 0=empty, 1=ribbon/skirt, 2=paper cone, 3=foliage, 4=roses, 5=lilies, 6=stamens
+
+  function put(x, y, rgb, t, alpha = 1) {
+    const ix = Math.round(x), iy = Math.round(y);
+    if (ix < 0 || ix >= COLS || iy < 0 || iy >= ROWS || alpha <= 0) return;
+    const idx = (iy * COLS + ix) * 4;
+    const curA = grid[idx + 3];
+    if (curA === 0) {
+      grid[idx] = rgb[0];
+      grid[idx + 1] = rgb[1];
+      grid[idx + 2] = rgb[2];
+      grid[idx + 3] = alpha;
+    } else {
+      const a = clamp(alpha);
+      grid[idx] = grid[idx] * (1 - a) + rgb[0] * a;
+      grid[idx + 1] = grid[idx + 1] * (1 - a) + rgb[1] * a;
+      grid[idx + 2] = grid[idx + 2] * (1 - a) + rgb[2] * a;
+      grid[idx + 3] = Math.min(1, curA + a * (1 - curA));
+    }
+    tag[iy * COLS + ix] = t;
+  }
+
+  function addDither(rgb, x, y, amt = 16) {
+    const n = (hash(x, y, 7) - 0.5) * amt;
+    return [
+      clamp(rgb[0] + n, 0, 255),
+      clamp(rgb[1] + n * 0.95, 0, 255),
+      clamp(rgb[2] + n, 0, 255)
+    ];
+  }
+
+  // --- 1. Dark green foliage dome & peeking leaves ---
+  function paintFoliage() {
+    for (let y = 7; y <= 76; y++) {
+      for (let x = 8; x <= 109; x++) {
+        const dx = (x - 58) / 48;
+        const dy = (y - 44) / 36;
+        const d = Math.hypot(dx, dy);
+        const edge = 0.93 + (vnoise(x, y, 6, 1) - 0.5) * 0.24 + Math.sin(Math.atan2(dy, dx) * 11) * 0.05;
+        if (d < edge && y < 74) {
+          const n = vnoise(x, y, 4.5, 11);
+          const vein = Math.sin((x * 0.4 + y * 0.55) + n * 3) * 0.5 + 0.5;
+          const darkCore = clamp(1 - Math.hypot((x - 55) / 22, (y - 36) / 18), 0, 1);
+          const col = mixRGB(
+            mixRGB([12, 24, 13], [28, 52, 28], n * 0.8 + vein * 0.25),
+            [52, 86, 42],
+            clamp((n - 0.48) * 1.4 - darkCore * 0.35, 0, 0.7)
+          );
+          const shade = d > edge - 0.14 ? 0.78 : 1;
+          put(x, y, addDither([col[0] * shade, col[1] * shade, col[2] * shade], x, y, 14), 3, 0.96);
+        }
+      }
+    }
+
+    const leaves = [
+      [18, 28, -2.5, 11, 4.2], [29, 17, -2.1, 9, 3.6], [42, 10, -1.9, 8, 3.2],
+      [78, 13, -0.7, 9, 3.5], [91, 20, -0.4, 10, 3.9], [100, 31, -0.1, 10, 4.2],
+      [13, 44, -2.8, 9, 3.8], [55, 29, -1.4, 9, 4.0], [56, 39, 1.5, 10, 4.6],
+      [63, 66, 1.3, 10, 4.5], [30, 65, 2.2, 10, 4.2], [60, 17, -1.3, 8, 3.6]
+    ];
+    for (const [lx, ly, ang, len, wid] of leaves) {
+      for (let i = -len; i <= len; i += 0.5) {
+        const u = (i + len) / (2 * len);
+        const halfW = wid * Math.sin(u * Math.PI) * (1 - 0.25 * u);
+        for (let j = -halfW; j <= halfW; j += 0.5) {
+          const px = lx + Math.cos(ang) * i - Math.sin(ang) * j;
+          const py = ly + Math.sin(ang) * i + Math.cos(ang) * j;
+          const mid = 1 - Math.abs(j) / (halfW + 0.01);
+          const col = mixRGB([20, 40, 21], [72, 110, 56], mid * 0.65 + u * 0.25);
+          put(px, py, addDither(col, px, py, 14), 3, 0.96);
+        }
+      }
+    }
+  }
+
+  // --- 2. Antique Dusty-Rose / Cocoa-Mauve Spiral Roses ---
+  function drawRose(cx, cy, rad, rot = 0, bright = 1.0) {
+    const bound = Math.ceil(rad + 2);
+    for (let dy = -bound; dy <= bound; dy++) {
+      for (let dx = -bound; dx <= bound; dx++) {
+        const x = cx + dx, y = cy + dy;
+        const r = Math.hypot(dx, dy);
+        if (r > rad) continue;
+        const nr = r / rad;
+        const ang = Math.atan2(dy, dx) + rot;
+        const lobes = Math.sin(ang * 5 + nr * 7.5 + vnoise(x, y, 3, 21) * 0.9);
+        const ring = Math.sin(nr * 14.5 + lobes * 1.15);
+        const rim = clamp((ring + 1) * 0.5, 0, 1);
+        const outerRuffle = nr > 0.78 ? Math.sin(ang * 7 + rot) * 0.14 : 0;
+        if (nr + outerRuffle > 1.01) continue;
+
+        let col;
+        if (nr < 0.25) {
+          col = mixRGB([48, 22, 26], [116, 62, 68], rim * 0.8 + nr);
+        } else if (nr < 0.65) {
+          col = mixRGB([66, 33, 38], [164, 102, 108], rim * 0.82);
+        } else {
+          col = mixRGB([92, 49, 55], [198, 134, 138], rim * 0.86);
+        }
+        const light = 0.84 + clamp((-dx - dy) / (rad * 2.2), -0.22, 0.26);
+        col = [col[0] * light * bright, col[1] * light * bright, col[2] * light * bright];
+        put(x, y, addDither(col, x, y, 16), 4, clamp((1.02 - nr) * 5, 0, 1));
+      }
+    }
+  }
+
+  // --- 3. Pink Stargazer Lilies ---
+  function drawLily(cx, cy, radius, tilt = 0, aspectY = 0.92, petalCount = 6, open = 1.0) {
+    const petalAngles = [];
+    for (let i = 0; i < petalCount; i++) {
+      petalAngles.push(tilt + (i * Math.PI * 2) / petalCount + (i % 2 === 0 ? 0 : 0.08));
+    }
+
+    for (let p = 0; p < petalCount; p++) {
+      const ang = petalAngles[p];
+      const foreshorten = 0.86 + 0.18 * Math.sin(ang + 0.5);
+      const len = radius * foreshorten;
+      const wid = radius * (p % 2 === 0 ? 0.36 : 0.31) * open;
+
+      for (let i = 0; i <= len; i += 0.45) {
+        const u = i / len;
+        const profile = Math.sin(Math.pow(u, 0.78) * Math.PI) * (1 - 0.12 * u * u);
+        const halfW = wid * profile;
+        const curve = Math.sin(u * Math.PI) * ((p % 2 === 0 ? 1 : -1) * 0.65);
+
+        for (let j = -halfW; j <= halfW; j += 0.45) {
+          const v = Math.abs(j) / (halfW + 0.01);
+          const px = cx + (Math.cos(ang) * i - Math.sin(ang) * (j + curve));
+          const py = cy + (Math.sin(ang) * i + Math.cos(ang) * (j + curve)) * aspectY;
+
+          let col;
+          if (u < 0.24) {
+            const t = clamp(u / 0.24);
+            col = mixRGB([176, 186, 128], [228, 224, 198], t * 0.6 + v * 0.4);
+          } else {
+            const edgeFactor = clamp((v - 0.58) / 0.38, 0, 1);
+            const tipWhite = clamp((u - 0.76) / 0.24, 0, 1);
+            const basePink = u < 0.62
+              ? mixRGB([164, 34, 82], [220, 74, 128], clamp((u - 0.22) / 0.4, 0, 1))
+              : mixRGB([212, 68, 120], [238, 138, 174], clamp((u - 0.62) / 0.28, 0, 1));
+            const rib = (1 - clamp(v / 0.22, 0, 1)) * 0.24;
+            const pink = [basePink[0] * (1 - rib * 0.35), basePink[1] * (1 - rib * 0.55), basePink[2] * (1 - rib * 0.4)];
+            col = mixRGB(pink, [246, 236, 240], Math.max(edgeFactor * 0.92, tipWhite * 0.85));
+
+            if (u > 0.26 && u < 0.66 && v < 0.62 && hash(Math.round(px), Math.round(py), 55) > 0.86) {
+              col = mixRGB(col, [112, 16, 48], 0.75);
+            }
+          }
+          if (v > 0.84) col = [Math.min(255, col[0] + 12), Math.min(255, col[1] + 12), Math.min(255, col[2] + 12)];
+          put(px, py, addDither(col, px, py, 14), 5, 1.0);
+        }
+      }
+    }
+
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const d = Math.hypot(dx, dy);
+        if (d < 2.9) {
+          const col = mixRGB([214, 218, 172], [142, 152, 98], d / 3);
+          put(cx + dx, cy + dy * aspectY, addDither(col, cx + dx, cy + dy, 12), 5, 1.0);
+        }
+      }
+    }
+
+    const stamenCount = petalCount === 6 ? 6 : 4;
+    for (let s = 0; s < stamenCount; s++) {
+      const sa = tilt + 0.35 + (s * Math.PI * 2) / stamenCount + (hash(s, Math.round(cx), 9) - 0.5) * 0.25;
+      const slen = radius * (0.42 + hash(s, Math.round(cy), 3) * 0.22);
+      for (let t = 0.2; t <= 1; t += 0.12) {
+        put(
+          cx + Math.cos(sa) * slen * t,
+          cy + Math.sin(sa) * slen * t * aspectY,
+          [212, 206, 176],
+          6,
+          0.9
+        );
+      }
+      const ax = cx + Math.cos(sa) * slen;
+      const ay = cy + Math.sin(sa) * slen * aspectY;
+      for (let dy = -1.6; dy <= 1.6; dy += 0.6) {
+        for (let dx = -1.6; dx <= 1.6; dx += 0.6) {
+          if (Math.hypot(dx, dy) < 1.65) {
+            const col = mixRGB([224, 96, 30], [166, 56, 18], Math.hypot(dx, dy) / 1.7);
+            put(ax + dx, ay + dy, addDither(col, ax + dx, ay + dy, 14), 6, 1.0);
+          }
+        }
+      }
+    }
+  }
+
+  // --- 4. Small outer orange/pink buds peeking from bouquet edges ---
+  function drawBudTip(x, y, ang, len = 6, color = [212, 92, 34]) {
+    for (let i = 0; i <= len; i += 0.5) {
+      const w = 1.9 * Math.sin((i / len) * Math.PI) + 0.5;
+      for (let j = -w; j <= w; j += 0.5) {
+        const px = x + Math.cos(ang) * i - Math.sin(ang) * j;
+        const py = y + Math.sin(ang) * i + Math.cos(ang) * j;
+        const c = mixRGB(color, [242, 168, 128], Math.max(0, 1 - Math.abs(j) / (w + 0.1)) * 0.35);
+        put(px, py, addDither(c, px, py, 16), 6, 0.96);
+      }
+    }
+  }
+
+  // --- 5. Pleated Dusty-Rose Wrapping Paper ---
+  function paintWrapper() {
+    const waistY = 101;
+    const waistX = 60.5;
+
+    for (let y = 43; y <= waistY; y++) {
+      const leftX = y < 49 ? 8 + (49 - y) * 1.4 : lerp(9, 50.5, Math.pow((y - 49) / (waistY - 49), 0.96));
+      const rightX = y < 44 ? 113 : lerp(113, 69.5, Math.pow((y - 44) / (waistY - 44), 0.94));
+
+      for (let x = Math.floor(leftX); x <= Math.ceil(rightX); x++) {
+        const u = (x - leftX) / (rightX - leftX + 0.001);
+        let topRim;
+        if (u < 0.14) topRim = 49 + u * 35;
+        else if (u < 0.82) topRim = 54 + Math.sin(((u - 0.14) / 0.68) * Math.PI) * 16.5;
+        else topRim = lerp(55, 43, (u - 0.82) / 0.18);
+        if (y < topRim) continue;
+
+        const angle = Math.atan2(y - (waistY + 6), x - waistX);
+        const pleatMain = Math.sin(angle * 22 + 0.4) * 0.5 + 0.5;
+        const pleatFine = Math.sin(angle * 56) * 0.5 + 0.5;
+        const fabricNoise = vnoise(x, y, 4, 33);
+
+        const leftWing = u < 0.18 && y < 74;
+        const rightWing = u > 0.80 && y < 74;
+        const nearRim = clamp(1 - (y - topRim) / 3.4, 0, 1);
+
+        let col = mixRGB([86, 48, 59], [164, 110, 124], pleatMain * 0.52 + pleatFine * 0.16 + fabricNoise * 0.32);
+        const sideLight = Math.pow(Math.abs(u - 0.44) * 2, 1.3) * 0.25;
+        col = mixRGB(col, [212, 168, 180], clamp(sideLight + nearRim * 0.52, 0, 0.72));
+
+        const creaseL = Math.exp(-Math.pow((u - 0.24) / 0.045, 2));
+        const creaseR = Math.exp(-Math.pow((u - 0.72) / 0.04, 2));
+        const shadowFactor = 1 - clamp((creaseL + creaseR) * 0.22 + (y > 90 ? (y - 90) * 0.015 : 0), 0, 0.42);
+        col = [col[0] * shadowFactor, col[1] * shadowFactor, col[2] * shadowFactor];
+
+        if ((leftWing || rightWing) && y - topRim < 5.5) {
+          col = mixRGB(col, [226, 186, 198], 0.42);
+        }
+
+        const weave = ((Math.round(x) + Math.round(y)) % 2 === 0 ? 5 : -4);
+        col = [col[0] + weave, col[1] + weave * 0.85, col[2] + weave];
+        put(x, y, addDither(col, x, y, 16), 2, 1.0);
+      }
+    }
+
+    for (let y = waistY; y <= 125; y++) {
+      const t = (y - waistY) / (125 - waistY);
+      const halfW = 10.5 + 8.5 * Math.sin(clamp(t * 1.18, 0, 1) * Math.PI * 0.78) + (t > 0.65 ? -(t - 0.65) * 14 : 0);
+      const centerX = waistX - 1.5 + t * 0.5;
+      const leftX = centerX - halfW;
+      const rightX = centerX + halfW;
+
+      for (let x = Math.floor(leftX); x <= Math.ceil(rightX); x++) {
+        const u = (x - leftX) / (rightX - leftX + 0.001);
+        const scallop = Math.sin(u * Math.PI * 7.5) * 1.8 + Math.sin(u * Math.PI * 3) * 1.2;
+        if (y > 122 + scallop) continue;
+        const pinch = clamp((y - waistY) / 7, 0, 1);
+        const pleat = Math.sin((x - centerX) * 0.85 + (t * 0.5)) * 0.5 + 0.5;
+        const n = vnoise(x, y, 3.5, 41);
+
+        let col = mixRGB([112, 62, 74], [202, 134, 152], pleat * 0.48 + n * 0.35 + 0.14);
+        col = mixRGB([76, 42, 50], col, 0.48 + pinch * 0.52);
+        const weave = ((Math.round(x) + Math.round(y)) % 2 === 0 ? 5 : -4);
+        put(x, y, addDither([col[0] + weave, col[1] + weave * 0.9, col[2] + weave], x, y, 16), 1, 1.0);
+      }
+    }
+  }
+
+  // --- 6. Champagne / Silver-Blush Satin Ribbon Bow ---
+  function paintRibbon() {
+    for (let y = 98; y <= 104.5; y += 0.5) {
+      const halfW = 10.5 - Math.abs(y - 101.2) * 0.25;
+      for (let x = 60.5 - halfW; x <= 60.5 + halfW; x += 0.5) {
+        const edge = Math.abs(y - 101.2) / 3.4;
+        const sheen = Math.cos((x - 60.5) / halfW * 1.4);
+        const col = mixRGB([128, 114, 118], [224, 210, 214], clamp(0.45 + sheen * 0.42 - edge * 0.35, 0, 1));
+        put(x, y, addDither(col, x, y, 12), 1, 0.98);
+      }
+    }
+
+    for (let a = 0; a < Math.PI * 2; a += 0.04) {
+      for (let r = 0.22; r <= 1.0; r += 0.08) {
+        const lx = 70.5 + Math.cos(a) * 9.2 * r;
+        const ly = 100.8 + Math.sin(a) * 5.2 * r - (lx - 61) * 0.16;
+        const hollow = r < 0.48 && Math.abs(a) < 2.2 ? 0.52 : 1.0;
+        const sheen = 0.5 + 0.45 * Math.sin(a * 2 + 0.8);
+        let col = mixRGB([116, 102, 106], [230, 218, 220], sheen * r);
+        col = [col[0] * hollow, col[1] * hollow, col[2] * hollow];
+        put(lx, ly, addDither(col, lx, ly, 16), 1, r > 0.8 ? 0.96 : 0.9);
+      }
+    }
+
+    for (let a = 0; a < Math.PI * 2; a += 0.045) {
+      for (let r = 0.24; r <= 1.0; r += 0.09) {
+        const lx = 52.8 + Math.cos(a) * 7.4 * r;
+        const ly = 101.5 + Math.sin(a) * 4.4 * r + (lx - 60) * 0.12;
+        const hollow = r < 0.5 ? 0.58 : 1.0;
+        const sheen = 0.42 + 0.45 * Math.sin(a * 2 - 0.5);
+        let col = mixRGB([112, 96, 100], [220, 206, 210], sheen * r);
+        col = [col[0] * hollow, col[1] * hollow, col[2] * hollow];
+        put(lx, ly, addDither(col, lx, ly, 14), 1, 0.92);
+      }
+    }
+
+    const drawTail = (sx, sy, ex, ey, w0, w1, curve) => {
+      for (let t = 0; t <= 1; t += 0.015) {
+        const cx = lerp(sx, ex, t) + Math.sin(t * Math.PI) * curve;
+        const cy = lerp(sy, ey, t);
+        const w = lerp(w0, w1, t);
+        for (let d = -w; d <= w; d += 0.45) {
+          const v = Math.abs(d) / (w + 0.01);
+          const sheen = 0.55 + 0.35 * Math.cos(t * 7 + d * 0.5);
+          const col = mixRGB([120, 104, 108], [226, 214, 218], clamp(sheen - v * 0.28, 0, 1));
+          put(cx + d, cy, addDither(col, cx + d, cy, 14), 1, 0.96);
+        }
+      }
+    };
+    drawTail(62.5, 103.5, 70.5, 124.5, 2.1, 1.4, 2.2);
+    drawTail(59.0, 104.0, 56.5, 118.5, 1.9, 1.2, -1.8);
+
+    for (let dy = -3; dy <= 3; dy += 0.5) {
+      for (let dx = -3.6; dx <= 3.6; dx += 0.5) {
+        const d = Math.hypot(dx / 3.6, dy / 3);
+        if (d <= 1) {
+          const col = mixRGB([236, 224, 226], [134, 118, 122], d * d);
+          put(61 + dx, 101.5 + dy, addDither(col, 61 + dx, 101.5 + dy, 10), 1, 1.0);
+        }
+      }
+    }
+  }
+
+  // --- Assemble bouquet layers (complete underneath the butterfly) ---
+  paintFoliage();
+
+  drawRose(45, 38, 10.5, 0.4, 0.96);
+  drawRose(65, 37, 11.2, 1.2, 1.02);
+  drawRose(30, 35, 8.2, 2.0, 0.94);
+  drawRose(85, 35, 8.5, 0.9, 0.96);
+  drawRose(55, 53, 9.6, 2.7, 1.0);
+  drawRose(20, 46, 7.2, 0.2, 0.92);
+  drawRose(97, 42, 7.5, 1.8, 0.95);
+  drawRose(48, 21, 7.2, 0.6, 0.92);
+  drawRose(60, 22, 6.2, 1.7, 0.92);
+  drawRose(74, 57, 8.0, 2.3, 0.98);
+  drawRose(32, 60, 7.5, 1.1, 0.96);
+
+  drawBudTip(18, 34, -2.1, 6, [206, 86, 28]);
+  drawBudTip(102, 29, -0.7, 6, [208, 90, 30]);
+  drawBudTip(41, 10, -1.6, 5, [212, 92, 34]);
+  drawBudTip(78, 11, -1.2, 5, [212, 92, 34]);
+  drawBudTip(10, 50, -2.5, 4, [200, 82, 30]);
+
+  drawLily(26, 28, 12.5, -0.4, 0.88, 6, 0.96);
+  drawLily(95, 44, 13.0, 0.5, 0.86, 6, 0.95);
+  drawLily(38, 21, 15.2, -0.25, 0.88, 6, 1.0);
+  drawLily(76, 22, 15.0, 0.35, 0.88, 6, 1.0);
+
+  paintWrapper();
+  paintRibbon();
+
+  drawLily(42, 54, 19.2, -0.18, 0.92, 6, 1.05);
+  drawLily(84, 54, 19.0, 0.22, 0.92, 6, 1.05);
+
+  // --- 7. Separate Animated Electric-Blue Morpho Butterfly Layer ---
+  const BF_PIVOT_X = 63.5;
+  const BF_PIVOT_Y = 15.5;
+  const bfMap = new Map();
+
+  function putBf(x, y, rgb, part) {
+    const ix = Math.round(x), iy = Math.round(y);
+    const r = Math.round(clamp(rgb[0], 0, 255));
+    const g = Math.round(clamp(rgb[1], 0, 255));
+    const b = Math.round(clamp(rgb[2], 0, 255));
+    bfMap.set(ix + ',' + iy, {
+      x: ix,
+      y: iy,
+      dx: ix - BF_PIVOT_X,
+      dy: iy - BF_PIVOT_Y,
+      r, g, b,
+      part,
+      fill: `rgb(${r},${g},${b})`,
+      phase: hash(ix, iy, 42) * Math.PI * 2
+    });
+  }
+
+  function buildButterfly() {
+    for (let y = 1; y <= 25; y++) {
+      for (let x = 47; x <= 76; x++) {
+        const u1 = ((x - 60) * 0.88 - (y - 10) * 0.45) / 10.2;
+        const v1 = ((x - 60) * 0.45 + (y - 10) * 0.88) / 6.8;
+        const dUpper = Math.hypot(u1, v1);
+
+        const u2 = ((x - 61.5) * 0.96 - (y - 19.2) * 0.14) / 10.6;
+        const v2 = ((x - 61.5) * 0.14 + (y - 19.2) * 0.96) / 4.2;
+        const dLower = Math.hypot(u2, v2);
+
+        const dBody = Math.hypot((x - 67.5) / 3.2, (y - 15.2) / 5.4);
+        if (dBody < 1.0 && dUpper > 0.72) {
+          const bCol = mixRGB([46, 32, 26], [98, 72, 62], 1 - dBody);
+          putBf(x, y, addDither(bCol, x, y, 12), 'body');
+        }
+
+        if (dUpper <= 1.02 || dLower <= 1.02) {
+          const isLower = dLower < dUpper;
+          const d = Math.min(dUpper, dLower);
+          const vein = Math.sin((x * 0.7 - y * 0.95) * 1.1) * 0.5 + 0.5;
+          let col;
+          if (d > 0.83) {
+            col = hash(x, y, 88) > 0.84 ? [196, 214, 232] : [14, 30, 64];
+          } else if (isLower) {
+            const grad = clamp((x - 52) / 18, 0, 1);
+            col = mixRGB([20, 124, 214], [74, 206, 232], (1 - d) * 0.75 + grad * 0.3);
+            col = mixRGB(col, [12, 68, 152], vein * 0.18);
+          } else {
+            const grad = clamp(1 - d * 0.85, 0, 1);
+            col = mixRGB([14, 86, 178], [48, 174, 248], grad * 0.78 + (1 - vein) * 0.22);
+            if (y < 7 && x > 56 && x < 67) col = mixRGB(col, [126, 212, 255], 0.38);
+          }
+          if (y >= 13 && y <= 16.5 && x >= 56 && x <= 71 && Math.abs(y - (15.6 - (x - 56) * 0.14)) < 1.25) {
+            col = mixRGB(col, [84, 62, 48], 0.82);
+          }
+          putBf(x, y, addDither(col, x, y, 12), isLower ? 'lower' : 'upper');
+        }
+      }
+    }
+
+    // Fine curled antennae travel with the body
+    putBf(51, 9, [36, 52, 82], 'body');
+    putBf(50, 7, [58, 82, 118], 'body');
+    putBf(53, 8, [36, 52, 82], 'body');
+    putBf(52, 5, [76, 102, 138], 'body');
+  }
+
+  buildButterfly();
+  const bfCells = Array.from(bfMap.values());
+  const bfUpperWingCells = bfCells.filter((c) => c.part === 'upper');
+  const bfDrawOrder = [
+    ...bfCells.filter((c) => c.part === 'lower'),
+    ...bfCells.filter((c) => c.part === 'body'),
+    ...bfCells.filter((c) => c.part === 'upper')
+  ];
+
+  // --- Convert bouquet grid into fast drawable stitch cell list ---
+  const cells = [];
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      const idx = (y * COLS + x) * 4;
+      const a = grid[idx + 3];
+      if (a < 0.08) continue;
+      const r = Math.round(clamp(grid[idx], 0, 255));
+      const g = Math.round(clamp(grid[idx + 1], 0, 255));
+      const b = Math.round(clamp(grid[idx + 2], 0, 255));
+      const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      if (lum < 0.04) continue;
+
+      const t = tag[y * COLS + x];
+      let baseDelay;
+      if (t === 1) baseDelay = (126 - y) * 18;
+      else if (t === 2) baseDelay = 340 + (102 - y) * 16 + Math.abs(x - 58) * 3;
+      else if (t === 3) baseDelay = 1120 + (75 - y) * 15;
+      else if (t === 4) baseDelay = 1520 + (68 - y) * 16;
+      else if (t === 5) baseDelay = 1980 + (72 - y) * 14;
+      else baseDelay = 2580 + hash(x, y, 2) * 300;
+
+      cells.push({
+        x, y, r, g, b, lum,
+        fill: `rgb(${r},${g},${b})`,
+        delay: baseDelay + hash(x, y, 99) * 190,
+        phase: hash(x, y, 42) * Math.PI * 2,
+        sx: (hash(x, y, 5) - 0.5) * 10,
+        sy: 8 + hash(x, y, 8) * 12
+      });
+    }
+  }
+
+  // Ambient tiny floating dust sparkles
+  const motes = Array.from({ length: 28 }, (_, i) => ({
+    x: hash(i, 1, 7) * COLS,
+    y: hash(i, 2, 7) * ROWS,
+    spd: 0.008 + hash(i, 3, 7) * 0.015,
+    phase: hash(i, 4, 7) * Math.PI * 2,
+    size: 0.35 + hash(i, 5, 7) * 0.45,
+    col: i % 5 === 0 ? '90,195,255' : (i % 3 === 0 ? '255,220,235' : '240,145,180')
+  }));
+
+  // Butterfly flight timeline & trail particles
+  const BF_START = 1850;
+  const BF_FLIGHT_DUR = 3200;
+  const BF_LAND_AT = BF_START + BF_FLIGHT_DUR;
+  let trail = [];
+  let landedBurstDone = false;
+  let lastTrailEmit = 0;
+  let flapPhase = 0;
+  let lastNow = performance.now();
+
+  let mode = 'mosaic';
+  let startTime = performance.now();
+  let cellSize = 4;
+  let offsetX = 0, offsetY = 0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.style.width = vw + 'px';
+    canvas.style.height = vh + 'px';
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const padW = vw * 0.94;
+    const padH = vh * 0.90;
+    cellSize = Math.min(padW / COLS, padH / ROWS);
+    offsetX = (vw - COLS * cellSize) / 2;
+    offsetY = (vh - ROWS * cellSize) / 2 - vh * 0.01;
+  }
+
+  function replay() {
+    const now = performance.now();
+    startTime = now;
+    lastNow = now;
+    trail = [];
+    landedBurstDone = false;
+    lastTrailEmit = 0;
+    flapPhase = 0;
+    hint.style.opacity = '0.45';
+  }
+
+  function drawUnit(px, py, size, color, r, g, b, lum, isButterfly, sparkle) {
+    const drawColor = sparkle > 0
+      ? `rgb(${Math.min(255, r + sparkle * 190)},${Math.min(255, g + sparkle * 200)},${Math.min(255, b + sparkle * 220)})`
+      : color;
+
+    if (mode === 'mosaic') {
+      ctx.fillStyle = drawColor;
+      ctx.fillRect(px, py, size, size);
+      if (cellSize >= 3.0 && lum > 0.14) {
+        ctx.fillStyle = isButterfly ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.18)';
+        ctx.fillRect(px, py, size * 0.52, Math.max(0.6, size * 0.26));
+      }
+    } else {
+      // Beads: glossy rounded diamond-art dots
+      const rad = size * 0.5;
+      const cx = px + rad;
+      const cy = py + rad;
+      ctx.fillStyle = drawColor;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+      ctx.fill();
+      if (cellSize >= 2.8 && lum > 0.12) {
+        ctx.fillStyle = isButterfly ? 'rgba(235,248,255,0.44)' : 'rgba(255,248,252,0.30)';
+        ctx.beginPath();
+        ctx.arc(cx - rad * 0.28, cy - rad * 0.28, Math.max(0.45, rad * 0.26), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function bezierPt(p0, p1, p2, p3, t) {
+    const mt = 1 - t;
+    const mt2 = mt * mt;
+    const t2 = t * t;
+    return {
+      x: mt2 * mt * p0.x + 3 * mt2 * t * p1.x + 3 * mt * t2 * p2.x + t2 * t * p3.x,
+      y: mt2 * mt * p0.y + 3 * mt2 * t * p1.y + 3 * mt * t2 * p2.y + t2 * t * p3.y
+    };
+  }
+
+  function emitSpark(x, y, vx, vy, col, life, sizeMul = 1) {
+    trail.push({ x, y, vx, vy, col, age: 0, life, sizeMul });
+  }
+
+  function drawButterfly(elapsed, now, dt, vw, vh) {
+    if (elapsed < BF_START) return;
+
+    const rawT = clamp((elapsed - BF_START) / BF_FLIGHT_DUR, 0, 1);
+    const perched = rawT >= 1;
+
+    // Graceful sweeping arc from off-screen upper-right to top center perch
+    const perch = {
+      x: offsetX + BF_PIVOT_X * cellSize,
+      y: offsetY + BF_PIVOT_Y * cellSize
+    };
+    const p0 = {
+      x: Math.max(vw + 70, offsetX + (COLS + 22) * cellSize),
+      y: Math.max(54, Math.min(vh * 0.26, offsetY + 12 * cellSize))
+    };
+    const p1 = {
+      x: Math.min(vw - 24, offsetX + 112 * cellSize),
+      y: offsetY + 52 * cellSize
+    };
+    const p2 = {
+      x: offsetX + 78 * cellSize,
+      y: Math.max(52, offsetY - 8 * cellSize)
+    };
+
+    let bx = perch.x, by = perch.y;
+    let tilt = 0;
+    let scale = 1;
+    let flapAmp = 0;
+    let farWingAlpha = 0;
+    let bobY = 0;
+
+    if (!perched) {
+      const u = 1 - Math.pow(1 - rawT, 1.75);
+      const pos = bezierPt(p0, p1, p2, perch, u);
+      const nextPos = bezierPt(p0, p1, p2, perch, Math.min(1, u + 0.015));
+
+      const weaveEnv = Math.sin(rawT * Math.PI) * (1 - rawT * 0.45);
+      const weaveY = Math.sin(rawT * Math.PI * 3.5) * cellSize * 4.2 * weaveEnv;
+      bx = pos.x;
+      by = pos.y + weaveY;
+
+      const dx = nextPos.x - pos.x;
+      const dy = nextPos.y - pos.y;
+      const rawSlope = Math.atan2(dy, Math.max(Math.abs(dx), cellSize * 4));
+      tilt = clamp(rawSlope * 0.85, -0.34, 0.34) * Math.pow(1 - rawT, 1.3);
+
+      scale = rawT < 0.65
+        ? lerp(0.76, 1.07, rawT / 0.65)
+        : lerp(1.07, 1.0, (rawT - 0.65) / 0.35);
+
+      const flapSpeed = lerp(0.025, 0.013, Math.pow(rawT, 1.4));
+      flapPhase += dt * flapSpeed;
+      flapAmp = 1 - Math.pow(clamp((rawT - 0.74) / 0.26, 0, 1), 1.8);
+      farWingAlpha = flapAmp * 0.78;
+      bobY = -Math.sin(flapPhase) * 2.1 * cellSize * flapAmp;
+
+      if (now - lastTrailEmit > 42) {
+        lastTrailEmit = now;
+        const count = rawT < 0.85 ? 2 : 1;
+        for (let k = 0; k < count; k++) {
+          const isCyan = (trail.length + k) % 3 === 0;
+          emitSpark(
+            bx + (Math.random() - 0.5) * cellSize * 8,
+            by + (Math.random() - 0.5) * cellSize * 6 + bobY,
+            (Math.random() - 0.2) * 0.022 * cellSize,
+            (0.01 + Math.random() * 0.022) * cellSize,
+            isCyan ? '96,216,255' : (k % 2 ? '56,162,250' : '225,244,255'),
+            750 + Math.random() * 450,
+            0.55 + Math.random() * 0.55
+          );
+        }
+      }
+    } else {
+      if (!landedBurstDone) {
+        landedBurstDone = true;
+        for (let i = 0; i < 16; i++) {
+          const ang = (i / 16) * Math.PI * 2 + Math.random() * 0.2;
+          const spd = (0.025 + Math.random() * 0.03) * cellSize;
+          emitSpark(
+            perch.x + Math.cos(ang) * cellSize * 3,
+            perch.y + Math.sin(ang) * cellSize * 2,
+            Math.cos(ang) * spd,
+            Math.sin(ang) * spd - 0.01 * cellSize,
+            i % 3 === 0 ? '255,220,238' : '98,205,255',
+            680 + Math.random() * 340,
+            0.65 + Math.random() * 0.45
+          );
+        }
+      }
+
+      // Gentle resting wing-breathe flutter every ~5.2 seconds
+      const idleSec = (elapsed - BF_LAND_AT) / 1000;
+      const cycle = idleSec % 5.2;
+      if (cycle > 1.0 && cycle < 2.2) {
+        const w = (cycle - 1.0) / 1.2;
+        const env = Math.sin(w * Math.PI);
+        flapPhase += dt * 0.008;
+        flapAmp = env * 0.22;
+        farWingAlpha = env * 0.14;
+      } else {
+        flapAmp = 0;
+        farWingAlpha = 0;
+      }
+    }
+
+    const gap = mode === 'dots' ? cellSize * 0.12 : cellSize * 0.14;
+    const drawS = Math.max(1, (cellSize - gap) * scale);
+    const wingUpperScaleY = 1 - flapAmp * (0.34 - 0.38 * Math.cos(flapPhase));
+    const wingLowerScaleY = 1 - flapAmp * (0.18 - 0.20 * Math.cos(flapPhase - 0.45));
+    const wingUpperShearX = flapAmp * Math.sin(flapPhase) * 0.16;
+
+    ctx.save();
+    ctx.translate(bx, by + bobY);
+    if (tilt !== 0) ctx.rotate(tilt);
+
+    if (!perched) {
+      const aura = ctx.createRadialGradient(0, 0, cellSize, 0, 0, cellSize * 15 * scale);
+      aura.addColorStop(0, 'rgba(54, 172, 255, 0.22)');
+      aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(0, 0, cellSize * 15 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Far wing visible in flight & subtle breath, folded away on perch
+    if (farWingAlpha > 0.02) {
+      const farScaleY = Math.max(0.28, 0.56 + 0.46 * Math.cos(flapPhase + 0.55));
+      ctx.globalAlpha = farWingAlpha;
+      for (let i = 0; i < bfUpperWingCells.length; i++) {
+        const c = bfUpperWingCells[i];
+        const fx = (c.dx * 0.92 + 2.6 - c.dy * 0.14) * cellSize * scale;
+        const fy = (c.dy * farScaleY - 2.0) * cellSize * scale;
+        drawUnit(
+          fx - drawS * 0.5,
+          fy - drawS * 0.5,
+          drawS * 0.96,
+          `rgb(${Math.round(c.r * 0.58)},${Math.round(c.g * 0.62)},${Math.round(c.b * 0.78)})`,
+          c.r * 0.58, c.g * 0.62, c.b * 0.78, 0.5, true, 0
+        );
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    for (let i = 0; i < bfDrawOrder.length; i++) {
+      const c = bfDrawOrder[i];
+      let lx = c.dx * cellSize * scale;
+      let ly = c.dy * cellSize * scale;
+
+      if (c.part === 'upper') {
+        lx += c.dy * wingUpperShearX * cellSize * scale;
+        ly = c.dy * wingUpperScaleY * cellSize * scale;
+      } else if (c.part === 'lower') {
+        ly = c.dy * wingLowerScaleY * cellSize * scale;
+      }
+
+      const shimmer = Math.max(0, Math.sin(now * 0.0045 + c.phase * 2.5 - c.x * 0.35)) * (perched ? 0.26 : 0.34);
+      drawUnit(lx - drawS * 0.5, ly - drawS * 0.5, drawS, c.fill, c.r, c.g, c.b, 0.7, true, shimmer);
+    }
+
+    ctx.restore();
+  }
+
+  function drawFrame(now) {
+    const dt = Math.min(50, Math.max(0, now - lastNow));
+    lastNow = now;
+    const elapsed = now - startTime;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, vw, vh);
+
+    if (elapsed > 1900) {
+      const gAlpha = clamp((elapsed - 1900) / 2200, 0, 1) * 0.14;
+      const rad = ctx.createRadialGradient(
+        offsetX + 58 * cellSize, offsetY + 46 * cellSize, 2,
+        offsetX + 58 * cellSize, offsetY + 46 * cellSize, COLS * cellSize * 0.56
+      );
+      rad.addColorStop(0, `rgba(218, 92, 138, ${gAlpha})`);
+      rad.addColorStop(0.55, `rgba(42, 118, 198, ${gAlpha * 0.42})`);
+      rad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = rad;
+      ctx.fillRect(0, 0, vw, vh);
+    }
+
+    for (const m of motes) {
+      m.y -= m.spd;
+      if (m.y < -2) m.y = ROWS + 2;
+      const tw = 0.25 + 0.75 * Math.sin(now * 0.002 + m.phase);
+      ctx.fillStyle = `rgba(${m.col}, ${tw * 0.45})`;
+      ctx.beginPath();
+      ctx.arc(offsetX + m.x * cellSize, offsetY + m.y * cellSize, m.size * cellSize * 0.65, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const gap = mode === 'dots' ? cellSize * 0.12 : cellSize * 0.14;
+    const drawS = Math.max(1, cellSize - gap);
+
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      const local = (elapsed - c.delay) / 280;
+      if (local <= 0) continue;
+
+      const p = local >= 1 ? 1 : 1 - Math.pow(1 - local, 3);
+      const px = offsetX + (c.x + c.sx * (1 - p)) * cellSize;
+      const py = offsetY + (c.y + c.sy * (1 - p)) * cellSize;
+
+      let sparkle = 0;
+      if (p === 1 && c.lum > 0.78 && Math.sin(now * 0.0025 + c.phase * 4) > 0.96) {
+        sparkle = 0.28;
+      }
+
+      ctx.globalAlpha = p;
+      const s = p < 1 ? drawS * (0.35 + 0.65 * p) : drawS;
+      const cx = px + (cellSize - s) * 0.5;
+      const cy = py + (cellSize - s) * 0.5;
+
+      drawUnit(cx, cy, s, c.fill, c.r, c.g, c.b, c.lum, false, sparkle);
+
+      if (local > 0 && local < 0.72) {
+        ctx.fillStyle = `rgba(255,245,250,${(1 - local / 0.72) * 0.55})`;
+        if (mode === 'mosaic') {
+          ctx.fillRect(px + cellSize * 0.2, py + cellSize * 0.2, cellSize * 0.6, cellSize * 0.6);
+        } else {
+          ctx.beginPath();
+          ctx.arc(px + cellSize * 0.5, py + cellSize * 0.5, cellSize * 0.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    for (let i = trail.length - 1; i >= 0; i--) {
+      const sp = trail[i];
+      sp.age += dt;
+      if (sp.age >= sp.life) {
+        trail.splice(i, 1);
+        continue;
+      }
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      const lifeRatio = 1 - sp.age / sp.life;
+      const sz = Math.max(1, drawS * sp.sizeMul * lifeRatio);
+      ctx.fillStyle = `rgba(${sp.col}, ${lifeRatio * 0.85})`;
+      if (mode === 'mosaic') {
+        ctx.fillRect(sp.x - sz * 0.5, sp.y - sz * 0.5, sz, sz);
+      } else {
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sz * 0.55, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    drawButterfly(elapsed, now, dt, vw, vh);
+
+    if (elapsed > 5600) hint.style.opacity = '0';
+    requestAnimationFrame(drawFrame);
+  }
+
+  canvas.addEventListener('click', replay);
+  document.getElementById('btn-replay').addEventListener('click', (e) => {
+    e.stopPropagation();
+    replay();
+  });
+  hud.querySelectorAll('button[data-mode]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      mode = btn.dataset.mode;
+      hud.querySelectorAll('button[data-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(drawFrame);
+})();
+</script>
+</body>
+</html>
